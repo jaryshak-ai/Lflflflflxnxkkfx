@@ -1,0 +1,653 @@
+name: Build Dset
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Create project
+        run: |
+          mkdir -p Dset/src/main/java/ru/eclips/dset
+          mkdir -p Dset/src/main/resources
+
+          cat > Dset/pom.xml <<'EOF'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <project xmlns="http://maven.apache.org/POM/4.0.0"
+                   xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+                   xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 http://maven.apache.org/xsd/maven-4.0.0.xsd">
+            <modelVersion>4.0.0</modelVersion>
+            <groupId>ru.eclips</groupId>
+            <artifactId>Dset</artifactId>
+            <version>1.0.0</version>
+            <packaging>jar</packaging>
+
+            <properties>
+              <maven.compiler.source>17</maven.compiler.source>
+              <maven.compiler.target>17</maven.compiler.target>
+              <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+            </properties>
+
+            <repositories>
+              <repository>
+                <id>lanink</id>
+                <url>https://repo.lanink.cn/repository/maven-public/</url>
+              </repository>
+            </repositories>
+
+            <dependencies>
+              <dependency>
+                <groupId>cn.nukkit</groupId>
+                <artifactId>Nukkit</artifactId>
+                <version>MOT-SNAPSHOT</version>
+                <scope>provided</scope>
+              </dependency>
+            </dependencies>
+
+            <build>
+              <finalName>Dset</finalName>
+            </build>
+          </project>
+          EOF
+
+          cat > Dset/src/main/resources/plugin.yml <<'EOF'
+          name: Dset
+          main: ru.eclips.dset.Dset
+          version: 1.0.0
+          api: ["1.0.0"]
+          author: Eclips
+          description: Точка спавна игроков после смерти и для новичков
+          softdepend: [PassAuth]
+
+          commands:
+            dset:
+              description: Задать точку спавна игроков (после смерти и для новичков)
+              usage: /dset
+              permission: dset.use
+
+          permissions:
+            dset.use:
+              description: Задавать точку спавна командой /dset
+              default: op
+          EOF
+
+          cat > Dset/src/main/resources/config.yml <<'EOF'
+          # Dset - настройки плагина.
+          # Сама точка спавна хранится в файле spawn.yml (задаётся командой /dset).
+
+          # Запасной мир: сюда отправляем, если точка /dset ещё не задана
+          # или её мир недоступен. Пусто = основной мир сервера.
+          fallback-world: mw8
+
+          # После смерти (от игрока, моба, крипера, падения и т.д.) игрок
+          # возрождается на точке /dset. Кровать и якорь возрождения игнорируются.
+          respawn-on-spawn-point: true
+
+          # Через сколько тиков после возрождения проверить, что игрок
+          # действительно оказался на точке (запасная защита). 20 тиков = 1 секунда.
+          respawn-check-ticks: 10
+
+          # Телепортировать новичков (первый заход) на точку /dset.
+          teleport-first-join: true
+
+          # Если после входа позиция игрока битая (нет мира, неверные координаты,
+          # провалился в пустоту) - отправить на точку /dset.
+          fix-broken-position: true
+
+          # Ниже этой высоты (Y) позиция считается битой.
+          broken-y-below: -100
+
+          # Если после входа игрок остался около точки авторизации PassAuth
+          # (его не вернули на старое место) - отправить на точку /dset.
+          fix-stuck-at-auth-spawn: true
+
+          # Радиус (в блоках) вокруг точки авторизации PassAuth для проверки выше.
+          auth-spawn-radius: 6
+
+          # Плагин НИЧЕГО не телепортирует, пока игрок не вошёл через PassAuth.
+          # Сколько тиков ждать после входа, чтобы PassAuth успел вернуть игрока на место.
+          post-login-delay-ticks: 15
+
+          # Минимум тиков после захода, раньше которых плагин ничего не делает.
+          min-join-delay-ticks: 40
+
+          # Сообщения. Подстановки: {world} {x} {y} {z}
+          messages:
+            only-player: "§cКоманда доступна только в игре."
+            no-permission: "§cУ вас нет прав на эту команду."
+            set: "§aТочка спавна установлена: §6{world} §a({x}, {y}, {z})"
+          EOF
+
+          cat > Dset/src/main/java/ru/eclips/dset/Dset.java <<'EOF'
+          package ru.eclips.dset;
+
+          import cn.nukkit.Player;
+          import cn.nukkit.command.Command;
+          import cn.nukkit.command.CommandSender;
+          import cn.nukkit.event.EventHandler;
+          import cn.nukkit.event.EventPriority;
+          import cn.nukkit.event.Listener;
+          import cn.nukkit.event.player.PlayerDeathEvent;
+          import cn.nukkit.event.player.PlayerJoinEvent;
+          import cn.nukkit.event.player.PlayerQuitEvent;
+          import cn.nukkit.event.player.PlayerRespawnEvent;
+          import cn.nukkit.level.Level;
+          import cn.nukkit.level.Location;
+          import cn.nukkit.level.Position;
+          import cn.nukkit.plugin.Plugin;
+          import cn.nukkit.plugin.PluginBase;
+          import cn.nukkit.utils.Config;
+
+          import java.io.File;
+          import java.lang.reflect.Field;
+          import java.lang.reflect.Method;
+          import java.util.ArrayList;
+          import java.util.HashMap;
+          import java.util.HashSet;
+          import java.util.Iterator;
+          import java.util.Locale;
+          import java.util.Map;
+          import java.util.Set;
+          import java.util.UUID;
+
+          public class Dset extends PluginBase implements Listener {
+
+              private static final int STEP = 5;
+              private static final int NULL_GRACE = 60;
+
+              private Config data;
+              private Config pending;
+              private final Set<String> pendingFirst = new HashSet<>();
+              private final Map<UUID, Wait> waiting = new HashMap<>();
+              private final Map<UUID, Check> checks = new HashMap<>();
+              private final Set<UUID> dead = new HashSet<>();
+              private long tick = 0;
+              private int errors = 0;
+              private boolean warnedMissing = false;
+
+              private static class Wait {
+                  Player player;
+                  long joinTick;
+                  long authedTick = -1;
+                  boolean first;
+              }
+
+              private static class Check {
+                  Player player;
+                  Location target;
+                  long due;
+              }
+
+              @Override
+              public void onEnable() {
+                  try {
+                      getDataFolder().mkdirs();
+                  } catch (Throwable ignored) {
+                  }
+                  saveDefaultConfig();
+                  data = new Config(new File(getDataFolder(), "spawn.yml"), Config.YAML);
+                  pending = new Config(new File(getDataFolder(), "pending.yml"), Config.YAML);
+                  try {
+                      pendingFirst.addAll(pending.getStringList("names"));
+                  } catch (Throwable ignored) {
+                  }
+                  getServer().getPluginManager().registerEvents(this, this);
+                  getServer().getScheduler().scheduleRepeatingTask(this, () -> {
+                      tick += STEP;
+                      try {
+                          process();
+                      } catch (Throwable t) {
+                          logError(t);
+                      }
+                  }, STEP);
+              }
+
+              // ---------------------------------------------------------- команда
+
+              @Override
+              public boolean onCommand(CommandSender sender, Command command, String label, String[] args) {
+                  if (!command.getName().equalsIgnoreCase("dset")) {
+                      return false;
+                  }
+                  if (!(sender instanceof Player)) {
+                      sender.sendMessage(msg("only-player", "§cКоманда доступна только в игре."));
+                      return true;
+                  }
+                  if (!sender.hasPermission("dset.use")) {
+                      sender.sendMessage(msg("no-permission", "§cУ вас нет прав на эту команду."));
+                      return true;
+                  }
+                  Player p = (Player) sender;
+                  Location l = p.getLocation();
+                  Level lv = l.getLevel();
+                  if (lv == null) {
+                      return true;
+                  }
+                  data.set("world", lv.getFolderName());
+                  data.set("x", l.getX());
+                  data.set("y", l.getY());
+                  data.set("z", l.getZ());
+                  data.set("yaw", l.getYaw());
+                  data.set("pitch", l.getPitch());
+                  try {
+                      data.save();
+                  } catch (Throwable t) {
+                      logError(t);
+                  }
+                  warnedMissing = false;
+                  String text = msg("set", "§aТочка спавна установлена: §6{world} §a({x}, {y}, {z})")
+                          .replace("{world}", lv.getFolderName())
+                          .replace("{x}", String.format(Locale.US, "%.1f", l.getX()))
+                          .replace("{y}", String.format(Locale.US, "%.1f", l.getY()))
+                          .replace("{z}", String.format(Locale.US, "%.1f", l.getZ()));
+                  p.sendMessage(text);
+                  return true;
+              }
+
+              // ---------------------------------------------------------- события
+
+              @EventHandler(priority = EventPriority.MONITOR)
+              public void onJoin(PlayerJoinEvent e) {
+                  try {
+                      Player p = e.getPlayer();
+                      UUID id = p.getUniqueId();
+                      dead.remove(id);
+                      checks.remove(id);
+                      String name = p.getName().toLowerCase(Locale.ROOT);
+                      boolean first = false;
+                      if (getConfig().getBoolean("teleport-first-join", true)) {
+                          first = pendingFirst.contains(name) || !playedBefore(p);
+                          if (first && pendingFirst.add(name)) {
+                              savePending();
+                          }
+                      }
+                      Wait w = new Wait();
+                      w.player = p;
+                      w.joinTick = tick;
+                      w.first = first;
+                      waiting.put(id, w);
+                  } catch (Throwable t) {
+                      logError(t);
+                  }
+              }
+
+              @EventHandler(priority = EventPriority.MONITOR)
+              public void onQuit(PlayerQuitEvent e) {
+                  try {
+                      UUID id = e.getPlayer().getUniqueId();
+                      waiting.remove(id);
+                      checks.remove(id);
+                      dead.remove(id);
+                  } catch (Throwable t) {
+                      logError(t);
+                  }
+              }
+
+              @EventHandler(priority = EventPriority.MONITOR)
+              public void onDeath(PlayerDeathEvent e) {
+                  try {
+                      Object en = e.getEntity();
+                      if (en instanceof Player) {
+                          dead.add(((Player) en).getUniqueId());
+                      }
+                  } catch (Throwable t) {
+                      logError(t);
+                  }
+              }
+
+              @EventHandler(priority = EventPriority.HIGH)
+              public void onRespawn(PlayerRespawnEvent e) {
+                  try {
+                      Player p = e.getPlayer();
+                      // Работаем только с настоящим возрождением после смерти,
+                      // а не с первым появлением при входе (им занимается PassAuth).
+                      if (!dead.remove(p.getUniqueId())) {
+                          return;
+                      }
+                      if (!getConfig().getBoolean("respawn-on-spawn-point", true)) {
+                          return;
+                      }
+                      if (isLocked(p, Long.MAX_VALUE)) {
+                          return;
+                      }
+                      Location target = resolveSpawn();
+                      if (target == null) {
+                          return;
+                      }
+                      try {
+                          e.setRespawnPosition(target);
+                      } catch (Throwable ignored) {
+                      }
+                      Check c = new Check();
+                      c.player = p;
+                      c.target = target;
+                      c.due = tick + Math.max(1, getConfig().getInt("respawn-check-ticks", 10));
+                      checks.put(p.getUniqueId(), c);
+                  } catch (Throwable t) {
+                      logError(t);
+                  }
+              }
+
+              // ---------------------------------------------------------- основной цикл
+
+              private void process() {
+                  if (!waiting.isEmpty()) {
+                      int postDelay = getConfig().getInt("post-login-delay-ticks", 15);
+                      int minJoin = getConfig().getInt("min-join-delay-ticks", 40);
+                      Iterator<Map.Entry<UUID, Wait>> it = waiting.entrySet().iterator();
+                      while (it.hasNext()) {
+                          Wait w = it.next().getValue();
+                          Player p = w.player;
+                          if (p == null || !p.isOnline()) {
+                              it.remove();
+                              continue;
+                          }
+                          long sinceJoin = tick - w.joinTick;
+                          if (sinceJoin < minJoin) {
+                              continue;
+                          }
+                          if (isLocked(p, sinceJoin)) {
+                              w.authedTick = -1;
+                              continue;
+                          }
+                          if (w.authedTick < 0) {
+                              w.authedTick = tick;
+                          }
+                          if (tick - w.authedTick < postDelay) {
+                              continue;
+                          }
+                          it.remove();
+                          try {
+                              handleLogin(p, w);
+                          } catch (Throwable t) {
+                              logError(t);
+                          }
+                      }
+                  }
+                  if (!checks.isEmpty()) {
+                      Iterator<Map.Entry<UUID, Check>> it2 = checks.entrySet().iterator();
+                      while (it2.hasNext()) {
+                          Check c = it2.next().getValue();
+                          if (tick < c.due) {
+                              continue;
+                          }
+                          it2.remove();
+                          try {
+                              runCheck(c);
+                          } catch (Throwable t) {
+                              logError(t);
+                          }
+                      }
+                  }
+              }
+
+              private void runCheck(Check c) {
+                  Player p = c.player;
+                  if (p == null || !p.isOnline()) {
+                      return;
+                  }
+                  if (isLocked(p, Long.MAX_VALUE)) {
+                      return;
+                  }
+                  Level lv = p.getLevel();
+                  boolean far = lv == null || lv != c.target.getLevel() || p.distanceSquared(c.target) > 16;
+                  if (far) {
+                      p.teleport(c.target);
+                  }
+              }
+
+              private void handleLogin(Player p, Wait w) {
+                  boolean need = false;
+                  if (w.first) {
+                      need = true;
+                  }
+                  if (!need && getConfig().getBoolean("fix-broken-position", true) && isBroken(p)) {
+                      need = true;
+                  }
+                  if (!need && getConfig().getBoolean("fix-stuck-at-auth-spawn", true) && atAuthSpawn(p)) {
+                      need = true;
+                  }
+                  if (!need) {
+                      return;
+                  }
+                  boolean ok = teleportToSpawn(p);
+                  if (ok && w.first) {
+                      String name = p.getName().toLowerCase(Locale.ROOT);
+                      if (pendingFirst.remove(name)) {
+                          savePending();
+                      }
+                  }
+              }
+
+              // ---------------------------------------------------------- PassAuth
+
+              /**
+               * true - игрок ещё не вошёл через PassAuth (заморожен, ослеплён, на точке авторизации).
+               * Если PassAuth не установлен - false.
+               */
+              private boolean isLocked(Player p, long sinceJoin) {
+                  Plugin pa;
+                  try {
+                      pa = getServer().getPluginManager().getPlugin("PassAuth");
+                  } catch (Throwable t) {
+                      pa = null;
+                  }
+                  if (pa == null || !pa.isEnabled()) {
+                      return false;
+                  }
+                  try {
+                      Field f = pa.getClass().getDeclaredField("states");
+                      f.setAccessible(true);
+                      Object map = f.get(pa);
+                      if (map instanceof Map) {
+                          Object st = ((Map<?, ?>) map).get(p.getUniqueId());
+                          if (st == null) {
+                              // состояние ещё не создано PassAuth - даём время
+                              return sinceJoin < NULL_GRACE;
+                          }
+                          Field fa = st.getClass().getDeclaredField("authed");
+                          fa.setAccessible(true);
+                          return !fa.getBoolean(st);
+                      }
+                  } catch (Throwable ignored) {
+                  }
+                  // запасной вариант: PassAuth замораживает и ослепляет не вошедших
+                  try {
+                      return p.isImmobile() || p.getEffect(15) != null;
+                  } catch (Throwable t) {
+                      return false;
+                  }
+              }
+
+              private boolean atAuthSpawn(Player p) {
+                  try {
+                      Plugin pa = getServer().getPluginManager().getPlugin("PassAuth");
+                      if (pa == null) {
+                          return false;
+                      }
+                      Field f = pa.getClass().getDeclaredField("authSpawn");
+                      f.setAccessible(true);
+                      Object pos = f.get(pa);
+                      if (pos == null) {
+                          return false;
+                      }
+                      Object lvlObj = readField(pos, "level");
+                      if (lvlObj == null) {
+                          return false;
+                      }
+                      String lvl = String.valueOf(lvlObj);
+                      double x = ((Number) readField(pos, "x")).doubleValue();
+                      double y = ((Number) readField(pos, "y")).doubleValue();
+                      double z = ((Number) readField(pos, "z")).doubleValue();
+                      Level lv = p.getLevel();
+                      if (lv == null) {
+                          return false;
+                      }
+                      if (!lvl.equalsIgnoreCase(lv.getName()) && !lvl.equalsIgnoreCase(lv.getFolderName())) {
+                          return false;
+                      }
+                      double r = getConfig().getDouble("auth-spawn-radius", 6);
+                      double dx = p.getX() - x;
+                      double dy = p.getY() - y;
+                      double dz = p.getZ() - z;
+                      return dx * dx + dy * dy + dz * dz <= r * r;
+                  } catch (Throwable t) {
+                      return false;
+                  }
+              }
+
+              private Object readField(Object o, String name) throws Exception {
+                  Field f = o.getClass().getDeclaredField(name);
+                  f.setAccessible(true);
+                  return f.get(o);
+              }
+
+              // ---------------------------------------------------------- позиции
+
+              private boolean isBroken(Player p) {
+                  Level lv = p.getLevel();
+                  if (lv == null) {
+                      return true;
+                  }
+                  double x = p.getX();
+                  double y = p.getY();
+                  double z = p.getZ();
+                  if (Double.isNaN(x) || Double.isNaN(y) || Double.isNaN(z)
+                          || Double.isInfinite(x) || Double.isInfinite(y) || Double.isInfinite(z)) {
+                      return true;
+                  }
+                  return y < getConfig().getDouble("broken-y-below", -100);
+              }
+
+              private boolean teleportToSpawn(Player p) {
+                  Location t = resolveSpawn();
+                  if (t == null) {
+                      return false;
+                  }
+                  try {
+                      return p.teleport(t);
+                  } catch (Throwable ex) {
+                      logError(ex);
+                      return false;
+                  }
+              }
+
+              private Location resolveSpawn() {
+                  String world = data.getString("world", "");
+                  if (world != null && !world.isEmpty()) {
+                      Level saved = findLevel(world);
+                      if (saved != null) {
+                          return new Location(
+                                  data.getDouble("x", 0), data.getDouble("y", 0), data.getDouble("z", 0),
+                                  data.getDouble("yaw", 0), data.getDouble("pitch", 0), saved);
+                      }
+                      if (!warnedMissing) {
+                          warnedMissing = true;
+                          getLogger().warning("Dset: мир точки спавна \"" + world + "\" не найден, использую запасной мир.");
+                      }
+                  }
+                  Level fbLevel = null;
+                  String fb = getConfig().getString("fallback-world", "");
+                  if (fb != null && !fb.trim().isEmpty()) {
+                      fbLevel = findLevel(fb.trim());
+                  }
+                  if (fbLevel == null) {
+                      fbLevel = getServer().getDefaultLevel();
+                  }
+                  if (fbLevel == null) {
+                      return null;
+                  }
+                  Position sp = fbLevel.getSafeSpawn();
+                  if (sp == null) {
+                      return null;
+                  }
+                  return new Location(sp.getX(), sp.getY(), sp.getZ(), 0, 0, fbLevel);
+              }
+
+              private Level findLevel(String name) {
+                  try {
+                      Level lv = getServer().getLevelByName(name);
+                      if (lv == null) {
+                          for (Level l : getServer().getLevels().values()) {
+                              if (name.equalsIgnoreCase(l.getFolderName()) || name.equalsIgnoreCase(l.getName())) {
+                                  lv = l;
+                                  break;
+                              }
+                          }
+                      }
+                      if (lv == null) {
+                          try {
+                              if (getServer().loadLevel(name)) {
+                                  lv = getServer().getLevelByName(name);
+                              }
+                          } catch (Throwable ignored) {
+                          }
+                      }
+                      return lv;
+                  } catch (Throwable t) {
+                      logError(t);
+                      return null;
+                  }
+              }
+
+              // ---------------------------------------------------------- вспомогательное
+
+              private boolean playedBefore(Player p) {
+                  try {
+                      Method m = p.getClass().getMethod("hasPlayedBefore");
+                      Object r = m.invoke(p);
+                      if (r instanceof Boolean) {
+                          return (Boolean) r;
+                      }
+                  } catch (Throwable ignored) {
+                  }
+                  // не уверены - считаем, что игрок уже играл (никого не телепортируем зря)
+                  return true;
+              }
+
+              private void savePending() {
+                  try {
+                      pending.set("names", new ArrayList<>(pendingFirst));
+                      pending.save();
+                  } catch (Throwable t) {
+                      logError(t);
+                  }
+              }
+
+              private String msg(String key, String def) {
+                  try {
+                      String s = getConfig().getString("messages." + key, def);
+                      return s == null ? def : s;
+                  } catch (Throwable t) {
+                      return def;
+                  }
+              }
+
+              private void logError(Throwable t) {
+                  if (errors++ < 5) {
+                      getLogger().warning("Dset: ошибка: " + t);
+                  }
+              }
+          }
+          EOF
+
+      - name: Build
+        working-directory: Dset
+        run: mvn -B clean package
+
+      - name: Upload jar
+        uses: actions/upload-artifact@v4
+        with:
+          name: Dset-jar
+          path: Dset/target/Dset.jar
